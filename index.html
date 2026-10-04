@@ -242,6 +242,13 @@
   .modal p{ font-size:13.5px; color:var(--ink-soft); margin:0 0 18px; }
   .modal-actions{ display:flex; justify-content:flex-end; gap:10px; }
 
+  .sync-veil{ position:fixed; inset:0; background:rgba(10,16,14,.55); z-index:80; display:flex; align-items:center; justify-content:center; padding:20px; }
+  .sync-card{ background:var(--surface); border-radius:var(--radius); padding:26px 28px; max-width:360px; width:100%; box-shadow:var(--shadow); text-align:center; }
+  .sync-spinner{ width:34px; height:34px; margin:0 auto 14px; border-radius:50%; border:3px solid var(--border); border-top-color:var(--accent); animation:sync-spin .8s linear infinite; }
+  @keyframes sync-spin{ to{ transform:rotate(360deg); } }
+  .sync-card h3{ font-size:15px; margin:0 0 6px; }
+  .sync-card p{ font-size:13px; color:var(--ink-soft); margin:0; }
+
   .history-empty{ text-align:center; padding:60px 20px; color:var(--ink-faint); }
   .history-empty .glyph{ font-size:30px; margin-bottom:10px; }
   .rec{ padding:16px 18px; margin-bottom:12px; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
@@ -883,16 +890,32 @@ function setupSignaturePad(key, canvasId){
 
   let drawing = false, dirty = false, last = null;
   function pos(e){ const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
-  function start(e){ drawing = true; last = pos(e); canvas.setPointerCapture(e.pointerId); }
+  function drawSegment(from, to){ ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.lineTo(to.x, to.y); ctx.stroke(); }
+  function start(e){
+    // 忽略非主要指標（例如手掌不小心壓到觸控面另一點），避免搶走 Apple Pencil 正在進行的筆畫。
+    if (e.isPrimary === false) return;
+    e.preventDefault();
+    drawing = true; last = pos(e);
+    try{ canvas.setPointerCapture(e.pointerId); }catch(err){}
+  }
   function move(e){
     if (!drawing) return;
-    const p = pos(e);
-    ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke();
-    last = p; dirty = true;
+    e.preventDefault();
+    // iPad／Apple Pencil 取樣率很高，一次 pointermove 之間常包含多筆被瀏覽器合併（coalesce）的取樣點；
+    // 若只畫最後一點，簽名筆畫容易斷斷續續、感覺卡卡的、線條會被拉直簡化。
+    // 把合併點全部連起來畫，簽名才會跟筆尖一樣滑順（不支援 getCoalescedEvents 的瀏覽器則退回單點畫法，行為不變）。
+    const events = (typeof e.getCoalescedEvents === "function" && e.getCoalescedEvents().length) ? e.getCoalescedEvents() : [e];
+    events.forEach(ev => {
+      const p = pos(ev);
+      drawSegment(last, p);
+      last = p;
+    });
+    dirty = true;
     canvas.classList.add("signed");
   }
-  function end(){
+  function end(e){
     if (!drawing) return;
+    if (e) e.preventDefault();
     drawing = false;
     if (dirty){ currentSt().signatures[key] = canvas.toDataURL("image/png"); scheduleAutosave(); }
   }
@@ -900,6 +923,11 @@ function setupSignaturePad(key, canvasId){
   canvas.addEventListener("pointermove", move);
   canvas.addEventListener("pointerup", end);
   canvas.addEventListener("pointerleave", end);
+  // iPad 上系統有時會判定觸控／筆的動作是手勢（例如手掌不小心碰到、或跟捲動手勢衝突），
+  // 中途直接送出 pointercancel 而不是正常的 pointerup——先前沒有處理這個事件，
+  // 會讓「正在畫」的狀態卡住，下一次落筆會從舊座標連一條不該出現的線過來，讓簽名看起來很難簽、很亂。
+  canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("lostpointercapture", end);
 
   signaturePads[key] = {
     canvas, ctx,
@@ -1289,6 +1317,28 @@ async function handleFinish(){
     const blob = await generatePdfBlob();
     lastPdfBlob = blob;
     const filename = pdfFilename();
+
+    // 先同步 Google Drive，最後才觸發本機下載：
+    // 使用者（尤其平板）看到「PDF 已下載」通常就代表任務結束、會立刻放下裝置或切到下一位受評醫師，
+    // 這個瞬間之後背景任務很容易被系統中斷。把順序反過來，等雲端同步這一步先塵埃落定，
+    // 才進行使用者眼中「大功告成」的本機下載動作，同步就不會再被使用者的正常操作打斷。
+    if (DRIVE_UPLOAD_URL){
+      btn.textContent = "同步至 Google Drive…";
+      showSyncOverlay();
+      try{
+        const driveResult = await uploadPdfToDrive(blob, filename);
+        if (driveResult && driveResult.ok){
+          toast("已同步上傳至 Google Drive。");
+        } else {
+          const errMsg = (driveResult && driveResult.error) ? driveResult.error : "原因不明，請查看瀏覽器主控台（Console）";
+          toast(`Google Drive 同步失敗：${errMsg}（PDF 已保留在本機）`, true);
+        }
+      } finally {
+        hideSyncOverlay();
+      }
+      btn.textContent = "產生中…";
+    }
+
     if (downloadsApi){
       try{
         await downloadsApi.save({ filename, data: blob });
@@ -1304,22 +1354,12 @@ async function handleFinish(){
       fallbackPrint();
     }
 
-    if (DRIVE_UPLOAD_URL){
-      btn.textContent = "同步至 Google Drive…";
-      const driveResult = await uploadPdfToDrive(blob, filename);
-      if (driveResult && driveResult.ok){
-        toast("已同步上傳至 Google Drive。");
-      } else {
-        const errMsg = (driveResult && driveResult.error) ? driveResult.error : "原因不明，請查看瀏覽器主控台（Console）";
-        toast(`Google Drive 同步失敗：${errMsg}（PDF 已保留在本機）`, true);
-      }
-    }
-
     await saveRecord(s, filename);
   } catch(e){
     console.error(e);
     toast("PDF 產生失敗，請重試一次。", true);
   } finally {
+    hideSyncOverlay();
     btn.disabled = false;
     btn.textContent = "完成評核並產生 PDF";
   }
@@ -1605,6 +1645,66 @@ async function deleteRecord(id){
   }catch(e){
     toast("刪除失敗，請再試一次。", true);
   }
+}
+
+/* ---------------- sync overlay ---------------- */
+// 產生 PDF 之後，同步上傳 Google Drive 是在背景默默進行的，過去只靠按鈕文字變化提示，
+// 很容易被使用者忽略——PDF 一下載完，人就切到下一位受評醫師或關掉分頁了，
+// 導致上傳其實還沒完成就被中斷，畫面上也不會留下任何「失敗」的痕跡。
+// 改用一個會擋住整個畫面、且離開頁面時會跳出瀏覽器原生警告的遮罩，明確請使用者稍候。
+let _syncBeforeUnloadHandler = null;
+let _syncWakeLock = null;
+
+// 平板／手機瀏覽器背景執行限制比筆電嚴格很多：只要螢幕自動鎖定或切到其他 App，
+// 背景分頁的 JS（含還在進行中的網路請求）幾乎會立刻被系統暫停，
+// 「離開頁面前跳出警告」在這種情境下幾乎沒有防護力（螢幕自動鎖定並不算「離開頁面」，不會觸發 beforeunload）。
+// 所以額外用 Screen Wake Lock API 在同步期間盡量讓螢幕保持喚醒，減少「同步到一半螢幕自動鎖定」的機率；
+// 不支援此 API 的瀏覽器則靜默略過，不影響其他功能。
+async function acquireSyncWakeLock(){
+  try{
+    if ("wakeLock" in navigator){
+      _syncWakeLock = await navigator.wakeLock.request("screen");
+    }
+  }catch(e){
+    console.warn("Screen Wake Lock 取得失敗（可忽略，不影響同步本身）：", e);
+  }
+}
+
+function releaseSyncWakeLock(){
+  if (_syncWakeLock){
+    try{ _syncWakeLock.release(); }catch(e){}
+    _syncWakeLock = null;
+  }
+}
+
+function showSyncOverlay(){
+  hideSyncOverlay();
+  const veil = document.createElement("div");
+  veil.className = "sync-veil";
+  veil.id = "syncVeil";
+  veil.innerHTML = `<div class="sync-card">
+      <div class="sync-spinner"></div>
+      <h3>正在儲存評核紀錄…</h3>
+      <p>正在同步至 Google Drive，請勿關閉、切換頁面或讓平板螢幕鎖定，最多約需 45 秒，完成後才會顯示下載完成訊息。</p>
+    </div>`;
+  document.body.appendChild(veil);
+  _syncBeforeUnloadHandler = (e) => {
+    e.preventDefault();
+    e.returnValue = "";
+    return "";
+  };
+  window.addEventListener("beforeunload", _syncBeforeUnloadHandler);
+  acquireSyncWakeLock();
+}
+
+function hideSyncOverlay(){
+  const veil = document.getElementById("syncVeil");
+  if (veil) veil.remove();
+  if (_syncBeforeUnloadHandler){
+    window.removeEventListener("beforeunload", _syncBeforeUnloadHandler);
+    _syncBeforeUnloadHandler = null;
+  }
+  releaseSyncWakeLock();
 }
 
 /* ---------------- modal ---------------- */
